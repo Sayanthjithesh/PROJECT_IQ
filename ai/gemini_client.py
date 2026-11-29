@@ -6,6 +6,7 @@ config.py and must never be hard-coded into source files.
 """
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 from config import (
@@ -25,6 +26,7 @@ def _get_client():
         return _client
     try:
         from google import genai
+
         _client = genai.Client(
             api_key=GEMINI_API_KEY,
             http_options=genai.types.HttpOptions(
@@ -42,13 +44,11 @@ def _friendly_error(exc: Exception) -> str:
     raw = str(exc)
     low = raw.lower()
     if "504" in low or "deadline_exceeded" in low or "deadline expired" in low:
-        return (
-            "Gemini timed out (504). Your project data is still saved; please try again shortly."
-        )
+        return "Gemini timed out (504). Your project data is saved; please try again shortly."
     if "503" in low or "unavailable" in low or "high demand" in low:
         return (
             "Gemini is temporarily unavailable or experiencing high demand (503). "
-            "Your project data is still saved. Please wait a little and retry."
+            "Your project data is saved. Please wait a little and retry."
         )
     if "429" in low or "quota" in low or "rate limit" in low or "resource_exhausted" in low:
         return (
@@ -59,67 +59,104 @@ def _friendly_error(exc: Exception) -> str:
         return "Gemini authentication failed. Check GEMINI_API_KEY in your local .env file."
     if "403" in low or "permission" in low or "forbidden" in low:
         return "Gemini rejected the request. Check API access, project permissions, and quota settings."
-    if "404" in low or "not found" in low:
-        return (
-            "The configured Gemini models are unavailable to this key. Check that the model "
-            "names are supported by your Google AI Studio account."
-        )
     if "timeout" in low or "timed out" in low or "connection" in low:
         return "Could not reach Gemini. Check your internet connection and retry."
-    return f"Gemini request failed ({type(exc).__name__}): {raw[:350]}"
+    return f"Gemini request failed ({type(exc).__name__}): {raw[:250]}"
+
+
+def _is_retryable_model_error(exc: Exception) -> bool:
+    code = getattr(exc, "code", None)
+    if code in {400, 404, 500, 502, 503, 504}:
+        return True
+    low = str(exc).lower()
+    return any(
+        marker in low
+        for marker in (
+            "404",
+            "not found",
+            "unsupported model",
+            "invalid model",
+            "500",
+            "502",
+            "503",
+            "504",
+            "unavailable",
+            "deadline_exceeded",
+            "deadline expired",
+            "timed out",
+            "timeout",
+        )
+    )
 
 
 def generate_text(prompt: str, system_instruction: str = "") -> str:
-    """Generate text with Gemini; return a clear, user-friendly error on failure."""
+    """Generate text with Gemini and try configured fallback models on model/API errors."""
     if not gemini_configured():
         return (
             "Gemini is not configured yet. Copy .env.example to .env, set "
-            "GEMINI_API_KEY to your own key, and restart PROJECTIQ. "
-            "Basic saved project details may still be available without Gemini."
+            "GEMINI_API_KEY to your own key, and restart PROJECTIQ."
         )
 
     client = _get_client()
     if client is None:
         return f"Gemini client could not be initialized: {_init_error or 'unknown error'}"
 
-    full_prompt = f"{system_instruction.strip()}\n\n{prompt}" if system_instruction.strip() else prompt
-    models_to_try = [GEMINI_MODEL_NAME]
-    if GEMINI_FALLBACK_MODEL_NAME and GEMINI_FALLBACK_MODEL_NAME not in models_to_try:
-        models_to_try.append(GEMINI_FALLBACK_MODEL_NAME)
+    from google.genai import types
 
-    for model_index, model_name in enumerate(models_to_try):
+    generation_config = types.GenerateContentConfig(
+        temperature=float(os.getenv("CHAT_TEMPERATURE", "0.3")),
+        max_output_tokens=int(os.getenv("CHAT_MAX_OUTPUT_TOKENS", "1200")),
+    )
+    full_prompt = f"{system_instruction.strip()}\n\n{prompt}" if system_instruction.strip() else prompt
+    candidate_models = (
+        GEMINI_MODEL_NAME,
+        GEMINI_FALLBACK_MODEL_NAME,
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-flash-lite-latest",
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-flash-latest",
+    )
+    models = list(dict.fromkeys(
+        name.strip().removeprefix("models/")
+        for name in candidate_models
+        if name and name.strip()
+    ))
+
+    last_error = None
+    for model_name in models:
         try:
             response = client.models.generate_content(
                 model=model_name,
                 contents=full_prompt,
+                config=generation_config,
             )
             answer = (getattr(response, "text", None) or "").strip()
             if answer:
                 return answer
             return "Gemini responded without text. Please rephrase the question and try again."
         except Exception as exc:  # external API failures
+            last_error = exc
             low = str(exc).lower()
-            code = getattr(exc, "code", None)
-            transient = code in {500, 502, 503, 504} or any(
-                token in low
-                for token in (
-                    "404",
-                    "500 internal",
-                    "502 bad gateway",
-                    "503",
-                    "504",
-                    "not found",
-                    "deadline_exceeded",
-                    "deadline expired",
-                    "timed out",
-                    "timeout",
-                    "connection reset",
-                )
+            if "429" in low or "quota" in low or "rate limit" in low:
+                return _friendly_error(exc)
+            if "401" in low or "unauthenticated" in low or "403" in low or "permission" in low:
+                return _friendly_error(exc)
+            if not _is_retryable_model_error(exc):
+                return _friendly_error(exc)
+
+    if last_error is not None:
+        if all(
+            marker in str(last_error).lower()
+            for marker in ("404", "not found", "unsupported model", "invalid model")
+        ):
+            return (
+                "None of the configured Gemini models is available to this API key. "
+                "Choose a model enabled for your key in GEMINI_MODEL."
             )
-            if model_index == 0 and len(models_to_try) > 1 and transient:
-                continue
-            return _friendly_error(exc)
-    return "Gemini request failed. Please try again."
+        return _friendly_error(last_error)
+    return "No Gemini model is configured. Set GEMINI_MODEL and retry."
 
 
 def gemini_status_message() -> str:

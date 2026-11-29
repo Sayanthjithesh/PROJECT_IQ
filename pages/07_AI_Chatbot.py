@@ -9,7 +9,7 @@ import json
 import streamlit as st
 
 from ai.gemini_client import gemini_status_message
-from ai.rag import answer_project_question, build_knowledge_base
+from ai.rag import answer_project_question, build_project_knowledge_base
 from config import APP_NAME
 from db.database import get_session, init_db
 from db.models import ChatMessage
@@ -81,7 +81,8 @@ if mode == "project_assistant" and version:
         for item in (version.get("recommendations") or [])[:20]
     ]
     outlook = version.get("outlook") or {}
-    knowledge_base = build_knowledge_base(
+    knowledge_base = build_project_knowledge_base(
+        storage_path=project["storage_path"],
         readme_text=dna.get("main_purpose", ""),
         analysis_summary=analysis_summary,
         extra_documents=[

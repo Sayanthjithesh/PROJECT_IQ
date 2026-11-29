@@ -62,7 +62,10 @@ IGNORED_FILE_EXTENSIONS = {
 APP_NAME = "PROJECTIQ"
 APP_TAGLINE = "Understand. Evaluate. Evolve."
 
-GEMINI_MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.8-flash").strip() or "gemini-3.8-flash"
+GEMINI_MODEL_NAME = (
+    os.getenv("GEMINI_MODEL", "gemini-flash-lite-latest").strip()
+    or "gemini-flash-lite-latest"
+)
 GEMINI_FALLBACK_MODEL_NAME = (
     os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite").strip()
     or "gemini-3.5-flash-lite"

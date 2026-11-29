@@ -15,7 +15,8 @@ automatically when both packages are installed (see requirements.txt),
 falling back to the TF-IDF retriever otherwise so the app always runs.
 """
 
-from typing import Dict, List, Tuple
+from pathlib import Path
+from typing import Dict, Iterable, List, Tuple
 
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.metrics.pairwise import cosine_similarity
@@ -72,7 +73,75 @@ def build_knowledge_base(readme_text: str, analysis_summary: str,
     return kb
 
 
-def retrieve_relevant_chunks(question: str, knowledge_base: List[Dict], top_k: int = 4) -> List[Dict]:
+def build_project_knowledge_base(
+    storage_path: str,
+    readme_text: str,
+    analysis_summary: str,
+    extra_documents: List[Tuple[str, str]] = None,
+) -> List[Dict]:
+    """Build project context from analysis data and actual project source files.
+
+    README text is included as supporting context, not as the primary source.
+    Files are size-limited and secrets/binary artifacts are excluded.
+    """
+    kb = build_knowledge_base(readme_text, analysis_summary, extra_documents)
+    root = Path(storage_path)
+    if not root.exists() or not root.is_dir():
+        return kb
+
+    text_extensions = {
+        ".py", ".js", ".jsx", ".ts", ".tsx", ".java", ".kt", ".kts", ".cs",
+        ".go", ".rs", ".php", ".rb", ".swift", ".c", ".cc", ".cpp", ".h",
+        ".hpp", ".html", ".css", ".scss", ".sql", ".json", ".yaml", ".yml",
+        ".toml", ".xml", ".md", ".txt", ".ini", ".cfg", ".conf", ".sh",
+        ".bat", ".ps1", ".vue", ".svelte",
+    }
+    ignored_names = {
+        "node_modules", ".git", "venv", ".venv", "env", "__pycache__", "dist",
+        "build", "target", "bin", "obj", ".next", ".idea", ".vscode",
+    }
+    secret_names = {
+        ".env", ".npmrc", "credentials.json", "secrets.json", "id_rsa",
+        "id_ed25519", ".pypirc",
+    }
+    secret_extensions = {".pem", ".key", ".pfx", ".p12", ".keystore"}
+
+    file_count = 0
+    total_chars = 0
+    max_files = 120
+    max_file_chars = 20_000
+    max_total_chars = 1_500_000
+
+    for path in sorted(root.rglob("*")):
+        if file_count >= max_files or total_chars >= max_total_chars:
+            break
+        if not path.is_file():
+            continue
+        if any(part.lower() in ignored_names for part in path.relative_to(root).parts):
+            continue
+        if path.name.lower() in secret_names or path.suffix.lower() in secret_extensions:
+            continue
+        if path.suffix.lower() not in text_extensions:
+            continue
+
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except (OSError, UnicodeDecodeError):
+            continue
+        text = text.strip()
+        if not text:
+            continue
+
+        relative = path.relative_to(root).as_posix()
+        remaining = max_total_chars - total_chars
+        text = text[:min(max_file_chars, remaining)]
+        kb.extend(_chunk_text(f"Project file: {relative}", text))
+        file_count += 1
+        total_chars += len(text)
+    return kb
+
+
+def retrieve_relevant_chunks(question: str, knowledge_base: List[Dict], top_k: int = 12) -> List[Dict]:
     if not knowledge_base:
         return []
 
@@ -102,9 +171,12 @@ def answer_project_question(question: str, knowledge_base: List[Dict], mode: str
     if mode == "project_assistant":
         system_instruction = (
             "You are the ProjectIQ Project-Aware Assistant. Answer the user's question about "
-            "THEIR OWN project using only the provided context. Be specific, professional, and "
-            "concise. If the context does not contain the answer, say so honestly rather than "
-            "guessing."
+            "THEIR OWN project using the provided analysis and project source-file context. "
+            "The source-file context is as important as the README and static analysis. "
+            "Inspect filenames, imports, routes, components, dependencies, and implementation "
+            "details before answering. Be specific and reference relevant file paths. Do not "
+            "claim that a feature exists unless the context supports it. "
+            "If the context does not contain the answer, say so honestly rather than guessing."
         )
     else:
         system_instruction = (
